@@ -1,4 +1,4 @@
-# V1.6
+# V1.12
 """
 Local web dashboard for the Kalshi BTC 15-min bot.
 
@@ -11,9 +11,12 @@ strip them all).
 
 Run:
     python server.py
-Then open http://localhost:8420 (or http://<this-pc's-LAN-IP>:8420 from your phone).
+By default it listens on 127.0.0.1:8420 only (reach it via an SSH tunnel, Cloudflare
+Tunnel or a reverse proxy). Override with DASHBOARD_HOST / DASHBOARD_PORT env vars,
+e.g. DASHBOARD_HOST=0.0.0.0 to open it to your LAN.
 
-SECURITY NOTE: this binds to 0.0.0.0 so it's reachable from other devices on
+SECURITY NOTE: by default this binds to 127.0.0.1 only. If you set
+DASHBOARD_HOST=0.0.0.0 it becomes reachable from other devices on
 your network (e.g. your phone), and it can start/stop the bot and edit its
 config - including your Kalshi credentials' file path and dry_run. A password
 is required on first load (set via the DASHBOARD_PASSWORD environment
@@ -25,6 +28,7 @@ not bank-grade security - don't expose this port to the open internet
 from __future__ import annotations
 
 import json
+import logging
 import os
 import secrets
 import subprocess
@@ -32,11 +36,10 @@ import sys
 import tempfile
 import threading
 import time
-import webbrowser
 from pathlib import Path
 
 import yaml as pyyaml  # PyYAML - tick_backtest.py's own loader; 'yaml' below is the ruamel instance
-from flask import Flask, jsonify, request, send_from_directory, session
+from flask import Flask, Response, jsonify, request, send_from_directory, session
 from ruamel.yaml import YAML
 
 BOT_DIR = Path(__file__).resolve().parent.parent  # the kalshi_btc_bot/ folder, one level up from webapp/
@@ -44,6 +47,11 @@ CONFIG_PATH = BOT_DIR / "config.yaml"
 BOT_SCRIPT = BOT_DIR / "bot.py"
 SECRET_FILE = Path(__file__).resolve().parent / ".dashboard_secret"
 DATA_DIR = BOT_DIR / "data"
+# Remembers that the bot is SUPPOSED to be running (created by Start, removed by Stop), so that if this
+# dashboard process is restarted (package-upgrade auto-restart, crash, VPS reboot) it starts the bot again
+# instead of leaving it silently stopped. A bot that was stopped with the Stop button stays stopped.
+BOT_INTENT_FILE = BOT_DIR / ".bot_should_run"
+LIVE_VIEW_PATH = BOT_DIR / "live_window.jsonl"  # written by live_view.py inside bot.py (current 15-min window only)
 RESULTS_DIR = BOT_DIR / "results"  # backtest .xlsx result files land here
 
 # bot.py / tick_backtest.py / simulator.py / state.py etc. all live in BOT_DIR
@@ -68,6 +76,33 @@ except Exception as e:  # noqa: BLE001
 app = Flask(__name__, static_folder="static", template_folder="templates")
 app.secret_key = secrets.token_hex(32)  # session signing key - regenerates each server restart, logging everyone out (intentional, simplest safe default)
 
+@app.after_request
+def _no_cache(resp):
+    """
+    The dashboard's files change with every deploy and the site sits behind Cloudflare, which
+    caches .js/.css by file extension - so after an update the browser could get the NEW
+    index.html with the OLD app.js/style.css (an unstyled, dead page). no-store tells both
+    Cloudflare and the browser never to keep them.
+    """
+    if request.path == "/" or request.path.startswith("/static/") or request.path.startswith("/api/"):
+        resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+class _QuietPollingFilter(logging.Filter):
+    """
+    The dashboard polls GET /api/... every 1-4 seconds from every open tab (status, state, logs, live view), and
+    Flask's dev server logs each request to stdout -> systemd's journal, which grew to ~1 GB. Drop only those
+    polling GETs (and static files); POSTs (login, Start/Stop, saving config), the page itself and errors are
+    still logged, so the journal keeps a useful audit trail.
+    """
+    def filter(self, record):
+        msg = record.getMessage()
+        return not ('"GET /api/' in msg or '"GET /static/' in msg)
+
+
+logging.getLogger("werkzeug").addFilter(_QuietPollingFilter())
+
 yaml = YAML()
 yaml.preserve_quotes = True
 yaml.indent(mapping=2, sequence=4, offset=2)
@@ -87,6 +122,7 @@ def _get_dashboard_password() -> str:
 
 
 DASHBOARD_PASSWORD = _get_dashboard_password()
+_PASSWORD_FROM_ENV = bool(os.environ.get("DASHBOARD_PASSWORD"))
 
 
 def require_auth(fn):
@@ -231,10 +267,21 @@ class BotProcess:
                 self.stopped_intentionally = False
             except Exception as e:  # noqa: BLE001
                 return False, f"Failed to start: {e}"
+            try:
+                BOT_INTENT_FILE.write_text(time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()) + "\n")
+            except OSError:
+                pass
             return True, f"Started (pid {self.proc.pid})."
 
     def stop(self) -> tuple[bool, str]:
         with self.lock:
+            # Pressing Stop always means "don't bring it back", even if the bot had already exited on its own.
+            try:
+                BOT_INTENT_FILE.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
             if self.proc is None or self.proc.poll() is not None:
                 self.proc = None
                 return False, "Bot is not running."
@@ -291,7 +338,17 @@ bot_process = BotProcess()
 
 @app.route("/")
 def index():
-    return send_from_directory(app.template_folder, "index.html")
+    # Cache-busting: append each static file's modification time to its URL, so after a deploy
+    # the browser/Cloudflare see a NEW url and can never serve a stale app.js/style.css next to
+    # a fresh index.html (no manual cache purge needed).
+    html = (Path(app.root_path) / app.template_folder / "index.html").read_text(encoding="utf-8")
+    for rel in ("app.js", "style.css"):
+        try:
+            ver = int((Path(app.root_path) / app.static_folder / rel).stat().st_mtime)
+        except OSError:
+            ver = 0
+        html = html.replace(f'/static/{rel}"', f'/static/{rel}?v={ver}"')
+    return Response(html, mimetype="text/html")
 
 
 @app.route("/api/login", methods=["POST"])
@@ -409,6 +466,77 @@ def api_live_tick():
         return jsonify(record)
     except Exception as e:  # noqa: BLE001
         return jsonify({"exists": False, "error": str(e)})
+
+
+@app.route("/api/live_view")
+@require_auth
+def api_live_view():
+    """
+    Feeds the Monitor tab's live chart. Reads ./live_window.jsonl (written once per second by
+    live_view.py inside the running bot): a "meta" line for the current 15-min window followed by
+    one tick line per second. To keep the polling cheap, the browser passes the window it already
+    has (?window=<window_open iso>) and the last tick time it saw (?since=<epoch ms>) and only gets
+    the NEW ticks; if the window changed (or it passes none) it gets the whole window again.
+
+    Also returns: server_ms (so the browser can tell how stale the last tick is without trusting
+    its own clock) and the bot's pending bets for this window (from bot_state.json).
+    """
+    window = request.args.get("window")
+    since = request.args.get("since", default=0, type=int)
+    server_ms = int(time.time() * 1000)
+
+    if not LIVE_VIEW_PATH.exists():
+        return jsonify({"exists": False, "server_ms": server_ms})
+    try:
+        with open(LIVE_VIEW_PATH, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError as e:  # noqa: BLE001
+        return jsonify({"exists": False, "server_ms": server_ms, "error": str(e)})
+
+    meta = None
+    ticks = []
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue  # partial last line while the bot is mid-write
+        if "meta" in rec:
+            meta = rec["meta"]
+        elif "t" in rec:
+            ticks.append(rec)
+    if meta is None:
+        return jsonify({"exists": False, "server_ms": server_ms})
+
+    last_tick_ms = ticks[-1]["t"] if ticks else None
+    full = window != meta.get("window_open")
+    if not full and since:
+        ticks = [t for t in ticks if t["t"] > since]
+
+    bets = []
+    try:
+        with open(BOT_DIR / "bot_state.json", "r", encoding="utf-8") as f:
+            state = json.load(f)
+        for b in state.get("pending_bets", []):
+            if b.get("window_close_iso") == meta.get("window_close"):
+                bets.append({
+                    "side": b.get("side"), "count": b.get("stake"),
+                    "price_cents": b.get("price_cents"), "ticker": b.get("ticker"),
+                })
+    except (OSError, ValueError):
+        pass
+
+    return jsonify({
+        "exists": True,
+        "server_ms": server_ms,
+        "last_tick_ms": last_tick_ms,
+        "full": full or not since,
+        "meta": meta,
+        "ticks": ticks,
+        "bets": bets,
+    })
 
 
 @app.route("/api/control/start", methods=["POST"])
@@ -928,37 +1056,35 @@ def api_backtest_open_folder():
     return jsonify({"ok": ok, "folder": str(folder), "file": select_file, "message": msg})
 
 
-def _open_browser_when_ready(url: str, timeout_sec: float = 10.0):
-    """
-    Polls the dashboard's own port until it responds, then opens the default
-    browser. Waiting for a real response (instead of a fixed sleep) avoids
-    opening the tab before Flask has actually started accepting connections,
-    which would just show a "can't connect" page.
-    """
-    import urllib.request
-    deadline = time.monotonic() + timeout_sec
-    while time.monotonic() < deadline:
-        try:
-            urllib.request.urlopen(url, timeout=1)
-            break
-        except Exception:
-            time.sleep(0.25)
-    webbrowser.open(url)
+def _autostart_bot_if_intended():
+    """On dashboard startup: if the bot was running when this process last went away (Start pressed, Stop not
+    pressed), start it again. Without this, any restart of this service silently left the bot stopped."""
+    if not BOT_INTENT_FILE.exists():
+        return
+    ok, msg = bot_process.start()
+    print(f"Autostart: bot was supposed to be running -> {msg}", flush=True)
 
 
 if __name__ == "__main__":
+    host = os.environ.get("DASHBOARD_HOST", "127.0.0.1")
+    port = int(os.environ.get("DASHBOARD_PORT", "8420"))
+
     print("=" * 60)
     print("Kalshi Bot Dashboard")
     print("=" * 60)
-    print(f"Dashboard password: {DASHBOARD_PASSWORD}")
-    print("(set DASHBOARD_PASSWORD env var to use your own instead of this generated one)")
+    if _PASSWORD_FROM_ENV:
+        print("Dashboard password: (set via DASHBOARD_PASSWORD env var)")
+    else:
+        print(f"Dashboard password: {DASHBOARD_PASSWORD}")
+        print("(set DASHBOARD_PASSWORD env var to use your own instead of this generated one)")
     print()
-    print("Open on this PC:      http://localhost:8420")
-    print("Open from your phone: http://<this-PC's-LAN-IP>:8420  (same Wi-Fi network)")
+    print(f"Listening on http://{host}:{port}")
+    if host in ("127.0.0.1", "localhost"):
+        print("Local only - reach it via SSH tunnel, Cloudflare Tunnel or a reverse proxy.")
+    else:
+        print(f"WARNING: bound to {host} - reachable from other machines. "
+              "Don't expose this port to the open internet without HTTPS.")
     print("=" * 60)
 
-    threading.Thread(
-        target=_open_browser_when_ready, args=("http://localhost:8420",), daemon=True,
-    ).start()
-
-    app.run(host="0.0.0.0", port=8420, debug=False)
+    _autostart_bot_if_intended()
+    app.run(host=host, port=port, debug=False)
