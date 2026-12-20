@@ -1,4 +1,4 @@
-# V1.1
+# V1.2
 """
 Fetches the current BTC/USD spot price from public sources.
 
@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import atexit
 import logging
+import re
 import time
 import threading
 from collections import deque
@@ -47,7 +48,7 @@ except ImportError:
     _PLAYWRIGHT_AVAILABLE = False
 
 _CFBENCHMARKS_URL = "https://www.cfbenchmarks.com/data/assets/BTC"
-_CFBENCHMARKS_SELECTOR = "span.tabular-nums"
+_CFBENCHMARKS_SELECTOR = "body"  # V1.2: price is read from the page text, not a CSS class
 
 # If the scraped price hasn't changed in this long, assume the page's own
 # live-update JS has silently stalled (e.g. throttled as a backgrounded tab,
@@ -56,6 +57,59 @@ _CFBENCHMARKS_SELECTOR = "span.tabular-nums"
 # the last (now frozen) value - so it has to be caught by comparing values
 # over time, not by error handling.
 _STALE_THRESHOLD_SEC = 15
+
+# --- V1.1: CF Benchmarks hardening ----------------------------------------
+# Max age of the cached CF Benchmarks price before it counts as unavailable, so
+# a dead scraper can never keep serving one frozen price as if it were live.
+_CF_MAX_CACHE_AGE_SEC = 20
+
+# Headless Chromium's default user agent contains "HeadlessChrome", which bot
+# protection commonly blocks - present a normal desktop Chrome UA instead.
+_CF_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+
+# Sanity range for a scraped BTC/USD price - rejects percentages, volumes, etc.
+# that may share the same CSS class as the main price.
+_CF_MIN_PLAUSIBLE_BTC = 1000.0
+_CF_MAX_PLAUSIBLE_BTC = 10000000.0
+
+_NUMBER_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
+
+_cf_consecutive_failures = 0   # drives the retry backoff in _cfbenchmarks_worker
+_cf_last_warn = {}             # message template -> monotonic time it was last logged
+_last_source_name = None       # last source get_btc_spot_price() returned from
+
+
+def _cf_warn(msg, *args):
+    """WARNING-level log, rate-limited per message to once a minute so a persistent failure can't flood bot.log."""
+    now = time.monotonic()
+    last = _cf_last_warn.get(msg)
+    if last is not None and now - last < 60.0:
+        return
+    _cf_last_warn[msg] = now
+    log.warning(msg, *args)
+
+
+_LATEST_PRICE_RE = re.compile(r"Latest price\s*\$?\s*([\d,]+(?:\.\d+)?)", re.IGNORECASE)
+
+
+def _pick_cf_price(page) -> Optional[float]:
+    """
+    Reads the BTC price from the page's visible text ("Latest price $46,735.50 BRTI ...").
+    Text-based on purpose: the CSS class the price used to sit in (span.tabular-nums)
+    disappeared in a CF Benchmarks front-end update.
+    """
+    text = page.locator("body").inner_text(timeout=3000)
+    match = _LATEST_PRICE_RE.search(text)
+    if not match:
+        return None
+    price = _parse_scraped_price(match.group(1))
+    if price is not None and _CF_MIN_PLAUSIBLE_BTC <= price <= _CF_MAX_PLAUSIBLE_BTC:
+        return price
+    return None
+# ---------------------------------------------------------------------------
 
 # Module-level state for the persistent scraping browser/page - kept alive
 # across calls to get_btc_spot_price() rather than relaunched every poll.
@@ -112,18 +166,33 @@ def _ensure_cfbenchmarks_page():
     if _page is not None:
         return _page
     if not _PLAYWRIGHT_AVAILABLE:
+        _cf_warn(
+            "CF Benchmarks: playwright is not installed (pip install playwright && playwright install chromium) "
+            "- using fallback price sources."
+        )
         return None
     try:
         _playwright_ctx = sync_playwright().start()
-        _browser = _playwright_ctx.chromium.launch(headless=True)
-        page = _browser.new_page()
-        page.goto(_CFBENCHMARKS_URL)
-        page.wait_for_selector(_CFBENCHMARKS_SELECTOR, timeout=15000)
+        _browser = _playwright_ctx.chromium.launch(
+            headless=True,
+            args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
+        )
+        context = _browser.new_context(
+            user_agent=_CF_USER_AGENT, viewport={"width": 1366, "height": 900}, locale="en-US",
+        )
+        page = context.new_page()
+        # "domcontentloaded", not the default "load": the page keeps live connections open,
+        # so "load" can time out even though the price is already rendering.
+        page.goto(_CFBENCHMARKS_URL, wait_until="domcontentloaded", timeout=30000)
+        # Wait until the price text is actually rendered (V1.2: text-based, not a CSS class).
+        page.wait_for_function(
+            r"() => /Latest price\s*\$?\s*[\d,]+/i.test(document.body.innerText)", timeout=25000,
+        )
         _page = page
-        log.debug("CF Benchmarks scraping browser started successfully.")
+        log.info("CF Benchmarks scraping browser started successfully.")
         return _page
     except Exception as e:  # noqa: BLE001
-        log.debug("Failed to start CF Benchmarks scraping browser: %s", e)
+        _cf_warn("Failed to start CF Benchmarks scraping browser: %s: %s", type(e).__name__, e)
         _cleanup_cfbenchmarks_browser()
         return None
 
@@ -132,8 +201,11 @@ def _parse_scraped_price(text: str) -> Optional[float]:
     text = text.strip()
     if not text or text in ("-", "--"):
         return None  # page hasn't populated a real value yet
+    match = _NUMBER_RE.search(text)
+    if not match:
+        return None
     try:
-        return float(text.replace("$", "").replace(",", ""))
+        return float(match.group(0).replace(",", ""))
     except ValueError:
         return None
 
@@ -209,11 +281,12 @@ def _from_cfbenchmarks_scrape() -> Optional[float]:
 
 def _cfbenchmarks_worker():
     """Dedicated background thread that continuously scrapes CF Benchmarks."""
-    global _cfbenchmarks_latest_price, _cfbenchmarks_latest_time
+    global _cfbenchmarks_latest_price, _cfbenchmarks_latest_time, _cf_consecutive_failures
     while True:
         try:
             if _force_reload_requested.is_set():
                 _force_reload_requested.clear()
+                _cf_consecutive_failures = 0  # a requested relaunch should not wait out a backoff
                 log.info("CF Benchmarks: forced reload requested - relaunching the scraping browser.")
                 # A full relaunch (not just page.reload()) so a new session always
                 # starts from a genuinely fresh browser/page, in case the "stuck"
@@ -227,10 +300,19 @@ def _cfbenchmarks_worker():
                 with _cfbenchmarks_lock:
                     _cfbenchmarks_latest_price = price
                     _cfbenchmarks_latest_time = time.time()
-                    _cfbenchmarks_history.append((_cfbenchmarks_latest_time, price))
+                _cf_consecutive_failures = 0
+            else:
+                _cf_consecutive_failures += 1
         except Exception as e:  # noqa: BLE001
-            log.debug("CF Benchmarks worker error: %s", e)
-        time.sleep(1.0)
+            _cf_consecutive_failures += 1
+            _cf_warn("CF Benchmarks worker error: %s: %s", type(e).__name__, e)
+        # Back off after repeated failures - each failed attempt can mean a full
+        # Chromium launch, which must not happen every second on a persistent problem.
+        if _cf_consecutive_failures < 3:
+            delay = 1.0
+        else:
+            delay = min(30.0, 2.0 ** (_cf_consecutive_failures - 2))
+        time.sleep(delay)
 
 def _start_cfbenchmarks_worker():
     global _cfbenchmarks_worker_started
@@ -276,12 +358,20 @@ def force_reload_cfbenchmarks():
     _force_reload_requested.set()
 
 def _from_cfbenchmarks_scrape() -> Optional[float]:
-    """Returns the latest cached CF Benchmarks price from the worker thread."""
+    """Returns the latest cached CF Benchmarks price from the worker thread (None if missing or stale)."""
     _start_cfbenchmarks_worker()
     with _cfbenchmarks_lock:
-        if _cfbenchmarks_latest_price is not None:
-            return _cfbenchmarks_latest_price
-    return None
+        price = _cfbenchmarks_latest_price
+        age = time.time() - _cfbenchmarks_latest_time
+    if price is None:
+        return None
+    if age > _CF_MAX_CACHE_AGE_SEC:
+        _cf_warn(
+            "CF Benchmarks cached price is %.0fs old (max %ss) - treating it as unavailable.",
+            age, _CF_MAX_CACHE_AGE_SEC,
+        )
+        return None
+    return price
 
 def _do_cfbenchmarks_scrape() -> Optional[float]:
     """The actual scraping logic, called ONLY from the dedicated worker thread."""
@@ -290,15 +380,18 @@ def _do_cfbenchmarks_scrape() -> Optional[float]:
     if page is None:
         return None
     try:
-        text = page.locator(_CFBENCHMARKS_SELECTOR).first.inner_text(timeout=3000)
-        price = _parse_scraped_price(text)
+        price = _pick_cf_price(page)
         if price is None:
             # Placeholder ("-") shown briefly on page load - give it one short retry.
             page.wait_for_timeout(500)
-            text = page.locator(_CFBENCHMARKS_SELECTOR).first.inner_text(timeout=3000)
-            price = _parse_scraped_price(text)
-            if price is None:
-                return None
+            price = _pick_cf_price(page)
+        if price is None:
+            _cf_warn(
+                "CF Benchmarks: no 'Latest price $...' text found in <%s> (page title=%s) - the page may be "
+                "blocked/challenged or its layout changed; run cf_diag.py to see what the browser receives.",
+                _CFBENCHMARKS_SELECTOR, ascii(page.title()),
+            )
+            return None
 
         now = time.monotonic()
         if price != _last_scraped_value:
@@ -320,8 +413,7 @@ def _do_cfbenchmarks_scrape() -> Optional[float]:
         page = _reload_cfbenchmarks_page()
         if page is not None:
             try:
-                text = page.locator(_CFBENCHMARKS_SELECTOR).first.inner_text(timeout=3000)
-                refreshed = _parse_scraped_price(text)
+                refreshed = _pick_cf_price(page)
                 if refreshed is not None:
                     price = refreshed
             except Exception as e:  # noqa: BLE001
@@ -332,7 +424,10 @@ def _do_cfbenchmarks_scrape() -> Optional[float]:
         _last_scraped_value, _last_scraped_value_since = price, time.monotonic()
         return price
     except Exception as e:  # noqa: BLE001
-        log.debug("CF Benchmarks scrape read failed, will reinitialize the browser next call: %s", e)
+        _cf_warn(
+            "CF Benchmarks scrape read failed (%s: %s) - will reinitialize the browser next call.",
+            type(e).__name__, e,
+        )
         _cleanup_cfbenchmarks_browser()
         return None
 
@@ -371,12 +466,18 @@ def get_btc_spot_price() -> tuple:
     """
     Try each source in order (CF Benchmarks' scraped BRTI first if Playwright
     is installed, then free exchange APIs). Returns (price, source_name) - both
-    None if every source failed.
+    None if every source failed. Logs whenever the active source changes
+    (WARNING when it is not CF Benchmarks), so a silent fallback is visible.
     """
+    global _last_source_name
     for name, fetch_fn in _SOURCES:
         try:
             price = fetch_fn()
             if price and price > 0:
+                if name != _last_source_name:
+                    level = logging.INFO if name == _SOURCES[0][0] else logging.WARNING
+                    log.log(level, "BTC spot price source: %s -> %s", _last_source_name or "(none)", name)
+                    _last_source_name = name
                 return price, name
         except Exception as e:  # noqa: BLE001 - any network/parsing failure just falls through to the next source
             log.debug("Spot price fetch from %s failed: %s", name, e)
